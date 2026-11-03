@@ -27,6 +27,8 @@ ovnKubernetes:
     - "172.18.0.0/16"
 
   # Label selector matching the base FRRConfiguration resource
-  # that RouteAdvertisements reference for BGP peering.
-  frrConfigurationSelector:
-    matchLabels: {}
+  # that RouteAdvertisements reference for BGP peering. The KIND scripts
+  # create a receive-all FRRConfiguration with this label. Override the
+  # selector when using a different FRRConfiguration. The default is applied
+  # in the template so a custom selector replaces it instead of merging labels.
+  frrConfigurationSelector: null

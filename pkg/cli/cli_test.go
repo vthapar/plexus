@@ -88,15 +88,38 @@ var _ = Describe("validate.go", func() {
 			Expect(validateCIDRs([]string{"not-a-cidr"})).To(MatchError(ContainSubstring("invalid CIDR")))
 		})
 
-		It("rejects two IPv4 CIDRs", func() {
-			Expect(validateCIDRs([]string{"10.0.0.0/24", "10.0.1.0/24"})).
-				To(MatchError(ContainSubstring("two IPv4")))
-		})
-
-		It("accepts dual-stack IPv4+IPv6", func() {
-			Expect(validateCIDRs([]string{"10.0.0.0/24", "fd00::/64"})).To(Succeed())
-		})
+		DescribeTable("validates network addresses and address families",
+			func(cidrs []string, errorText string) {
+				err := validateCIDRs(cidrs)
+				if errorText == "" {
+					Expect(err).NotTo(HaveOccurred())
+				} else {
+					Expect(err).To(MatchError(ContainSubstring(errorText)))
+				}
+			},
+			Entry("IPv4 network", []string{"10.0.1.0/24"}, ""),
+			Entry("dual stack", []string{"10.0.1.0/24", "fd00::/64"}, ""),
+			Entry("IPv4 host bits", []string{"10.0.1.5/24"}, "use the network address"),
+			Entry("IPv6 host bits", []string{"fd00::1/64"}, "use the network address"),
+			Entry("two IPv4 networks", []string{"10.0.1.0/24", "10.0.2.0/24"}, "two IPv4"),
+		)
 	})
+
+	DescribeTable("validateSubnetName",
+		func(domain, subnet, errorText string) {
+			err := validateSubnetName(domain, subnet)
+			if errorText == "" {
+				Expect(err).NotTo(HaveOccurred())
+			} else {
+				Expect(err).To(MatchError(ContainSubstring(errorText)))
+			}
+		},
+		Entry("valid names", "production", "web", ""),
+		Entry("invalid subnet characters", "production", "Bad_Name", "invalid subnet name"),
+		Entry("empty subnet name", "production", "", "invalid subnet name"),
+		Entry("combined name too long", strings.Repeat("a", 60), "web", "invalid combined AND and subnet name"),
+		Entry("invalid domain characters", "has.dot", "web", "invalid combined AND and subnet name"),
+	)
 
 	Describe("toCIDRs / cidrStrings", func() {
 		It("round-trips CIDR strings", func() {
@@ -120,10 +143,28 @@ var _ = Describe("validate.go", func() {
 			Expect(m).To(Equal(map[string]string{"region": "us-east", "zone": "a"}))
 		})
 
+		It("accepts a qualified key and an empty value", func() {
+			m, err := parseKeyValuePairs([]string{"topology.kubernetes.io/zone=rack-a", "optional="})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(m).To(Equal(map[string]string{
+				"topology.kubernetes.io/zone": "rack-a",
+				"optional":                    "",
+			}))
+		})
+
 		It("rejects a pair without =", func() {
 			_, err := parseKeyValuePairs([]string{"region"})
 			Expect(err).To(MatchError(ContainSubstring("must be key=value")))
 		})
+
+		DescribeTable("rejects invalid Kubernetes labels",
+			func(pair, errorText string) {
+				_, err := parseKeyValuePairs([]string{pair})
+				Expect(err).To(MatchError(ContainSubstring(errorText)))
+			},
+			Entry("invalid key", "bad/key/part=x", "invalid label key"),
+			Entry("invalid value", "region=bad value", "invalid label value"),
+		)
 	})
 })
 
@@ -140,6 +181,15 @@ var _ = Describe("describe.go helpers", func() {
 		got := formatAZ(az)
 		Expect(got).To(ContainSubstring("cluster(region=us-east)"))
 		Expect(got).To(ContainSubstring("node(topology.kubernetes.io/zone=rack-a)"))
+	})
+
+	It("formats cluster selector expressions", func() {
+		az := v1beta1.AvailabilityZone{ClusterSelector: metav1.LabelSelector{
+			MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "region", Operator: metav1.LabelSelectorOpIn, Values: []string{"east", "west"},
+			}},
+		}}
+		Expect(formatAZ(az)).To(ContainSubstring("region In east,west"))
 	})
 
 	It("formats durations", func() {
@@ -172,7 +222,7 @@ var _ = Describe("root.go", func() {
 		cmd := NewRootCommand(clientFn)
 		var buf bytes.Buffer
 		cmd.SetOut(&buf)
-		cmd.SetArgs([]string{"create", "root-wired"})
+		cmd.SetArgs([]string{"create", "root-wired", "web", "--cidr", "10.0.1.0/24"})
 		Expect(cmd.Execute()).To(Succeed())
 
 		c, err := clientFn()
@@ -180,6 +230,8 @@ var _ = Describe("root.go", func() {
 		and := &v1beta1.AdministrativeNetworkDomain{}
 		Expect(c.Get(context.Background(), client.ObjectKey{Name: "root-wired"}, and)).To(Succeed(),
 			"root command must use the injected factory, not DefaultClientFactory")
+		Expect(and.Spec.Subnets).To(HaveLen(1))
+		Expect(and.Spec.Subnets[0].Name).To(Equal("web"))
 	})
 })
 
@@ -199,7 +251,7 @@ var _ = Describe("create command", func() {
 		clientFn := fakeClientFn()
 		cmd := newCreateCommand(clientFn)
 		cmd.SetOut(&buf)
-		cmd.SetArgs([]string{"my-network"})
+		cmd.SetArgs([]string{"my-network", "web", "--cidr", "10.0.1.0/24"})
 		Expect(cmd.Execute()).To(Succeed())
 		Expect(buf.String()).To(ContainSubstring("administrativenetworkdomain/my-network created"))
 
@@ -209,11 +261,45 @@ var _ = Describe("create command", func() {
 		and := &v1beta1.AdministrativeNetworkDomain{}
 		Expect(c.Get(context.Background(), client.ObjectKey{Name: "my-network"}, and)).To(Succeed())
 		Expect(and.Name).To(Equal("my-network"))
+		Expect(and.Spec.Subnets).To(HaveLen(1))
+		Expect(and.Spec.Subnets[0].Name).To(Equal("web"))
+		Expect(and.Spec.Subnets[0].CIDRs).To(Equal([]v1beta1.CIDR{"10.0.1.0/24"}))
+	})
+
+	It("creates the first subnet with cluster and node selectors", func() {
+		clientFn := fakeClientFn()
+		cmd := newCreateCommand(clientFn)
+		cmd.SetArgs([]string{"my-network", "web", "--cidr", "10.0.1.0/24",
+			"--cluster-selector", "region=eu-west", "--node-selector", "topology.kubernetes.io/zone=rack-a"})
+		Expect(cmd.Execute()).To(Succeed())
+
+		c, err := clientFn()
+		Expect(err).NotTo(HaveOccurred())
+		and := &v1beta1.AdministrativeNetworkDomain{}
+		Expect(c.Get(context.Background(), client.ObjectKey{Name: "my-network"}, and)).To(Succeed())
+		Expect(and.Spec.Subnets).To(HaveLen(1))
+		Expect(and.Spec.Subnets[0].AvailabilityZone).To(Equal(v1beta1.AvailabilityZone{
+			ClusterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "eu-west"}},
+			NodeSelector:    map[string]string{"topology.kubernetes.io/zone": "rack-a"},
+		}))
+	})
+
+	It("rejects --node-selector without --cluster-selector before touching the client", func() {
+		cmd := newCreateCommand(errClientFn("should not be called"))
+		cmd.SetArgs([]string{"my-network", "web", "--cidr", "10.0.1.0/24", "--node-selector", "zone=a"})
+		Expect(cmd.Execute()).To(MatchError(ContainSubstring("--cluster-selector is required")))
+	})
+
+	It("rejects an invalid cluster selector before touching the client", func() {
+		cmd := newCreateCommand(errClientFn("should not be called"))
+		cmd.SetArgs([]string{"my-network", "web", "--cidr", "10.0.1.0/24",
+			"--cluster-selector", "bad/key/part=x"})
+		Expect(cmd.Execute()).To(MatchError(ContainSubstring("invalid --cluster-selector: invalid label key")))
 	})
 
 	It("returns an error when the client fails", func() {
 		cmd := newCreateCommand(errClientFn("no kubeconfig"))
-		cmd.SetArgs([]string{"my-network"})
+		cmd.SetArgs([]string{"my-network", "web", "--cidr", "10.0.1.0/24"})
 		Expect(cmd.Execute()).To(MatchError(ContainSubstring("no kubeconfig")))
 	})
 })
@@ -375,6 +461,13 @@ var _ = Describe("add-subnet command", func() {
 		Expect(cmd.Execute()).To(MatchError(ContainSubstring("--cluster-selector is required")))
 	})
 
+	It("rejects an invalid node selector before touching the client", func() {
+		cmd := newAddSubnetCommand(errClientFn("should not be called"))
+		cmd.SetArgs([]string{"prod", "web", "--cidr", "10.0.1.0/24",
+			"--cluster-selector", "region=eu-west", "--node-selector", "zone=bad value"})
+		Expect(cmd.Execute()).To(MatchError(ContainSubstring("invalid --node-selector: invalid label value")))
+	})
+
 	It("returns an error when the AND does not exist", func() {
 		cmd := newAddSubnetCommand(fakeClientFn())
 		cmd.SetArgs([]string{"missing", "web", "--cidr", "10.0.1.0/24"})
@@ -401,6 +494,7 @@ var _ = Describe("delete-subnet command", func() {
 	It("removes a subnet with --yes and prints confirmation", func() {
 		and := testAND("prod",
 			v1beta1.Subnet{Name: "web", CIDRs: []v1beta1.CIDR{"10.0.1.0/24"}, Type: v1beta1.SubnetTypePublic},
+			v1beta1.Subnet{Name: "app", CIDRs: []v1beta1.CIDR{"10.0.2.0/24"}, Type: v1beta1.SubnetTypePrivate},
 		)
 		var buf bytes.Buffer
 		clientFn := fakeClientFn(and)
@@ -415,12 +509,14 @@ var _ = Describe("delete-subnet command", func() {
 		Expect(err).NotTo(HaveOccurred())
 		updated := &v1beta1.AdministrativeNetworkDomain{}
 		Expect(c.Get(context.Background(), client.ObjectKey{Name: "prod"}, updated)).To(Succeed())
-		Expect(updated.Spec.Subnets).To(BeEmpty())
+		Expect(updated.Spec.Subnets).To(HaveLen(1))
+		Expect(updated.Spec.Subnets[0].Name).To(Equal("app"))
 	})
 
 	It("prompts for confirmation and deletes when the user answers y", func() {
 		and := testAND("prod",
 			v1beta1.Subnet{Name: "web", CIDRs: []v1beta1.CIDR{"10.0.1.0/24"}, Type: v1beta1.SubnetTypePublic},
+			v1beta1.Subnet{Name: "app", CIDRs: []v1beta1.CIDR{"10.0.2.0/24"}, Type: v1beta1.SubnetTypePrivate},
 		)
 		var buf bytes.Buffer
 		cmd := newDeleteSubnetCommand(fakeClientFn(and))

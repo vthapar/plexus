@@ -2,6 +2,8 @@ package v1beta1_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -138,6 +141,41 @@ var _ = Describe("AdministrativeNetworkDomain", func() {
 		err := k8sClient.Create(ctx, created)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("subnets"))
+	})
+
+	It("rejects removing the last subnet through a merge patch", func() {
+		created = testAND("and-crd-remove-last", testSubnet("web", testCIDRWeb, v1beta1.SubnetTypePublic))
+		Expect(k8sClient.Create(ctx, created)).To(Succeed())
+
+		err := k8sClient.Patch(ctx, created, client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"subnets":[]}}`)))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected API validation error, got %v", err)
+
+		actual := &v1beta1.AdministrativeNetworkDomain{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(created), actual)).To(Succeed())
+		Expect(actual.Spec.Subnets).To(HaveLen(1))
+	})
+
+	It("accepts 100 subnets but rejects a 101st through a merge patch", func() {
+		subnets := make([]v1beta1.Subnet, 100)
+		for i := range subnets {
+			subnets[i] = testSubnet(fmt.Sprintf("subnet-%d", i),
+				fmt.Sprintf("10.0.%d.0/24", i), v1beta1.SubnetTypePrivate)
+		}
+		created = testAND("and-crd-max-subnets", subnets...)
+		Expect(k8sClient.Create(ctx, created)).To(Succeed())
+
+		subnets = append(subnets, testSubnet("subnet-100", "10.0.100.0/24", v1beta1.SubnetTypePrivate))
+		patchBytes, err := json.Marshal(map[string]interface{}{
+			"spec": map[string]interface{}{"subnets": subnets},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		err = k8sClient.Patch(ctx, created, client.RawPatch(types.MergePatchType, patchBytes))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected API validation error, got %v", err)
+
+		actual := &v1beta1.AdministrativeNetworkDomain{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(created), actual)).To(Succeed())
+		Expect(actual.Spec.Subnets).To(HaveLen(100))
 	})
 
 	It("accepts dual-stack CIDRs on a subnet", func() {

@@ -73,7 +73,6 @@ Examples:
 			if !found {
 				return fmt.Errorf("subnet %q not found in AND %q", subnetName, ndName)
 			}
-
 			patchBytes, err := json.Marshal(map[string]interface{}{
 				"spec": map[string]interface{}{
 					"subnets": remaining,

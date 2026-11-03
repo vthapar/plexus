@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -34,6 +33,9 @@ Examples:
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ndName := args[0]
 			subnetName := args[1]
+			if err := validateSubnetName(ndName, subnetName); err != nil {
+				return err
+			}
 
 			if err := validateCIDRs(cidrs); err != nil {
 				return err
@@ -44,23 +46,9 @@ Examples:
 				return err
 			}
 
-			var az v1beta1.AvailabilityZone
-			if len(clusterSelector) > 0 || len(nodeSelector) > 0 {
-				csLabels, err := parseKeyValuePairs(clusterSelector)
-				if err != nil {
-					return fmt.Errorf("invalid --cluster-selector: %w", err)
-				}
-				nsLabels, err := parseKeyValuePairs(nodeSelector)
-				if err != nil {
-					return fmt.Errorf("invalid --node-selector: %w", err)
-				}
-				if len(csLabels) == 0 {
-					return fmt.Errorf("--cluster-selector is required when --node-selector is specified")
-				}
-				az = v1beta1.AvailabilityZone{
-					ClusterSelector: metav1.LabelSelector{MatchLabels: csLabels},
-					NodeSelector:    nsLabels,
-				}
+			az, err := parseAvailabilityZone(clusterSelector, nodeSelector)
+			if err != nil {
+				return err
 			}
 
 			c, err := clientFn()
@@ -72,7 +60,6 @@ Examples:
 			if err := c.Get(context.TODO(), client.ObjectKey{Name: ndName}, and); err != nil {
 				return fmt.Errorf("getting AND %q: %w", ndName, err)
 			}
-
 			for _, s := range and.Spec.Subnets {
 				if s.Name == subnetName {
 					return fmt.Errorf("subnet %q already exists in AND %q", subnetName, ndName)
