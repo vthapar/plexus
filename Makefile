@@ -154,4 +154,25 @@ kind-multi: ## Create a multi-cluster (hub + 1 spoke) Plexus dev environment
 
 .PHONY: kind-delete
 kind-delete: ## Tear down all Plexus KIND clusters
-	@contrib/plexus-kind-multi.sh --delete 2>/dev/null; contrib/plexus-kind.sh --delete 2>/dev/null; true
+	@status=0; \
+		contrib/plexus-kind-multi.sh --delete || status=1; \
+		contrib/plexus-kind.sh --delete || status=1; \
+		exit $$status
+
+E2E_HUB_KUBECONFIG   ?= $(HOME)/plexus-hub.conf
+E2E_SPOKE_KUBECONFIG ?= $(HOME)/plexus-spoke-1.conf
+E2E_SPOKE_CLUSTER_NAME ?= plexus-spoke-1
+E2E_AND              ?= production
+E2E_TIMEOUT          ?= 180
+E2E_CLEANUP          ?= true
+
+.PHONY: e2e-multi
+e2e-multi: ## Run e2e validation and datapath tests on a deployed kind-multi setup
+	go test -tags=e2e ./tests/e2e -v -count=1 -timeout=30m -args \
+		-hub-kubeconfig=$(E2E_HUB_KUBECONFIG) \
+		-spoke-kubeconfig=$(E2E_SPOKE_KUBECONFIG) \
+		-spoke-cluster-name=$(E2E_SPOKE_CLUSTER_NAME) \
+		-and=$(E2E_AND) \
+		-e2e-timeout=$(E2E_TIMEOUT)s \
+		-cleanup=$(E2E_CLEANUP) \
+		-ginkgo.v

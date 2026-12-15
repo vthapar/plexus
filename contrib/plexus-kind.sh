@@ -41,7 +41,10 @@ DOCKER_NET="plexus-${CLUSTER_NAME}"
 
 if [ "$DELETE" = true ]; then
   echo "=== Deleting cluster ${CLUSTER_NAME} ==="
-  kind delete cluster --name "$CLUSTER_NAME" 2>/dev/null || true
+  existing_clusters=$(kind get clusters)
+  if grep -qxF "$CLUSTER_NAME" <<< "$existing_clusters"; then
+    kind delete cluster --name "$CLUSTER_NAME"
+  fi
   cleanup_external_frr
   delete_docker_network "$DOCKER_NET"
   rm -f "$KUBECONFIG_FILE"
