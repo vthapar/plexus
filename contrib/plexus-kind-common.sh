@@ -16,6 +16,8 @@ readonly FRR_K8S_UPSTREAM_FRR_IMAGE="quay.io/frrouting/frr:10.4.1"
 readonly FRR_K8S_ALL_IN_ONE_UPSTREAM_FRR_IMAGE="quay.io/frrouting/frr:10.4.3"
 readonly FRR_DEPLOYED_IMAGE="quay.io/frrouting/frr:10.6.0"
 readonly FRR_EXTERNAL_DEMO_IMAGE="${FRR_DEPLOYED_IMAGE}"
+readonly FRR_CONFIG_LABEL_KEY="plexus.io/frr-configuration"
+readonly FRR_CONFIG_LABEL_VALUE="base"
 FRR_K8S_FRR_IMAGE="${FRR_K8S_FRR_IMAGE:-${FRR_DEPLOYED_IMAGE}}"
 FRR_TMP_DIR=""
 
@@ -66,7 +68,14 @@ compute_cidrs() {
 
 docker_network_cidr() {
   local name=$1
-  $OCI_BIN network inspect "$name" --format '{{(index .IPAM.Config 0).Subnet}}'
+  local cidr
+  cidr=$($OCI_BIN network inspect "$name" --format '{{json .IPAM.Config}}' | \
+    jq -r '[.[].Subnet | select(contains(":") | not)][0] // empty')
+  if [ -z "$cidr" ]; then
+    echo "error: Docker network ${name} has no IPv4 subnet" >&2
+    return 1
+  fi
+  echo "$cidr"
 }
 
 create_docker_network() {
@@ -161,7 +170,8 @@ install_ovnk_crds() {
 
   local multus_version="v4.1.3"
   echo "  Multus CNI ${multus_version} (provides NetworkAttachmentDefinition CRD)..."
-  wget -qO- "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${multus_version}/deployments/multus-daemonset.yml" | \
+  curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
+    "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${multus_version}/deployments/multus-daemonset.yml" | \
     sed -e "s|multus-cni:snapshot|multus-cni:${multus_version}|g" | \
     KUBECONFIG="$kubeconfig" kubectl apply -f -
 
@@ -182,8 +192,10 @@ install_ovnk_crds() {
 
 helm_install_ovnk() {
   local name=$1 kubeconfig=$2 network=${3:-kind}
-  local api_url
+  local api_url previous_api_url
   api_url=$(detect_api_url "$name" "$network")
+  previous_api_url=$(KUBECONFIG="$kubeconfig" kubectl get configmap ovn-config \
+    -n ovn-kubernetes -o jsonpath='{.data.k8s_apiserver}' 2>/dev/null || true)
 
   install_ovnk_crds "$kubeconfig"
 
@@ -212,6 +224,16 @@ helm_install_ovnk() {
     --set-string global.v4JoinSubnet="${JOIN_SUBNET}" \
     --set-string global.v4TransitSubnet="${TRANSIT_SUBNET}" \
     --set-string global.v4MasqueradeSubnet="${MASQ_SUBNET}"
+
+  # The API URL is injected as an environment variable from ovn-config.
+  # Helm updates the ConfigMap but existing pods retain the old value until
+  # restarted. This matters when reusing a KIND cluster after its network IP
+  # changes: the old address is not in the API server certificate SAN.
+  if [ -n "$previous_api_url" ] && [ "$previous_api_url" != "$api_url" ]; then
+    echo "OVN API URL changed from ${previous_api_url} to ${api_url}; restarting OVN pods..."
+    KUBECONFIG="$kubeconfig" kubectl rollout restart -n ovn-kubernetes \
+      daemonset/ovnkube-identity daemonset/ovnkube-node deployment/ovnkube-control-plane
+  fi
 }
 
 # Adapted from ovn-kubernetes/contrib/kind-common.sh: clone_frr().
@@ -362,11 +384,12 @@ install_frr_k8s() {
 
   KUBECONFIG="$kubeconfig" kubectl apply -f "${FRR_TMP_DIR}/frr-k8s/config/all-in-one/frr-k8s.yaml"
 
-  echo "Waiting for FRR-K8s to be ready..."
+  echo "Waiting for FRR-K8s daemon to be ready..."
   if ! KUBECONFIG="$kubeconfig" kubectl rollout status \
-      -n frr-k8s-system daemonset frr-k8s-daemon --timeout 5m; then
-    echo "Warning: frr-k8s-daemon did not roll out within 5m; current pod state:"
-    KUBECONFIG="$kubeconfig" kubectl get pods -n frr-k8s-system
+      -n frr-k8s-system daemonset/frr-k8s-daemon --timeout 10m; then
+    echo "error: frr-k8s-daemon did not roll out within 10m; current pod state:" >&2
+    KUBECONFIG="$kubeconfig" kubectl get pods -n frr-k8s-system >&2 || true
+    return 1
   fi
 }
 
@@ -381,21 +404,34 @@ install_frr_k8s() {
 configure_frr_k8s_peering() {
   local kubeconfig=$1 cluster_name=$2 frr_network=${3:-kind}
 
-  echo "Waiting for FRR-K8s webhook to become ready..."
-  # The webhook declares readiness before its endpoint is actually serving,
-  # so curl from inside the control-plane node to verify.
-  local r=0
-  timeout 120s bash -x <<PROBE || r=$?
-while true; do
-  CLUSTER_IP=\$(KUBECONFIG="$kubeconfig" kubectl get svc -n frr-k8s-system frr-k8s-webhook-service -o jsonpath='{.spec.clusterIP}')
-  $OCI_BIN exec "${cluster_name}-control-plane" curl -ksS --connect-timeout 10 "https://\${CLUSTER_IP}" && exit 0
-  echo "Waiting for frr-k8s webhook..."
-  sleep 1
-done
-PROBE
-  if [ "$r" -ne 0 ]; then
-    KUBECONFIG="$kubeconfig" kubectl describe pod -n frr-k8s-system -l app=frr-k8s-webhook-server
-    KUBECONFIG="$kubeconfig" kubectl logs -n frr-k8s-system -l app=frr-k8s-webhook-server
+  # The webhook pod cannot schedule until OVN makes the nodes Ready, so wait
+  # here, after OVN installation, rather than in install_frr_k8s.
+  echo "Waiting for FRR-K8s webhook deployment to be ready..."
+  if ! KUBECONFIG="$kubeconfig" kubectl rollout status \
+      -n frr-k8s-system deployment/frr-k8s-statuscleaner --timeout 10m; then
+    echo "error: frr-k8s-statuscleaner did not roll out within 10m; current pod state:" >&2
+    KUBECONFIG="$kubeconfig" kubectl get pods -n frr-k8s-system >&2 || true
+    return 1
+  fi
+
+  echo "Waiting for FRR-K8s webhook service to respond..."
+  # The pod can become Ready before the Service is reachable from the node.
+  # Check the endpoint used by Kubernetes admission before creating the CR.
+  local deadline=$((SECONDS + 120)) cluster_ip ready=false
+  while (( SECONDS < deadline )); do
+    cluster_ip=$(KUBECONFIG="$kubeconfig" kubectl get svc -n frr-k8s-system \
+      frr-k8s-webhook-service --request-timeout=10s -o jsonpath='{.spec.clusterIP}' 2>/dev/null) || true
+    if [ -n "$cluster_ip" ] && $OCI_BIN exec "${cluster_name}-control-plane" \
+        curl -kfsS --connect-timeout 5 --max-time 10 "https://${cluster_ip}/healthz" >/dev/null 2>&1; then
+      ready=true
+      break
+    fi
+    sleep 2
+  done
+  if [ "$ready" != true ]; then
+    echo "error: FRR-K8s webhook service did not respond within 120s" >&2
+    KUBECONFIG="$kubeconfig" kubectl get pods -n frr-k8s-system >&2 || true
+    return 1
   fi
 
   # Resolve FRR's IP on this cluster's Docker network so frr-k8s nodes peer
@@ -415,6 +451,8 @@ apiVersion: frrk8s.metallb.io/v1beta1
 kind: FRRConfiguration
 metadata:
   name: receive-all
+  labels:
+    ${FRR_CONFIG_LABEL_KEY}: ${FRR_CONFIG_LABEL_VALUE}
 spec:
   bgp:
     routers:
@@ -452,6 +490,7 @@ deploy_plexus_controller() {
     --set image.repository="${PLEXUS_IMAGE%:*}"
     --set image.tag="${PLEXUS_IMAGE##*:}"
     --set image.pullPolicy=Never
+    --set-json "ovnKubernetes.frrConfigurationSelector.matchLabels={\"${FRR_CONFIG_LABEL_KEY}\":\"${FRR_CONFIG_LABEL_VALUE}\"}"
   )
   if [ ${#vtep_cidrs[@]} -gt 0 ]; then
     local vtep_json
@@ -476,6 +515,7 @@ wait_for_ovnk() {
   local failed=false
   for resource in \
       "daemonset/ovs-node" \
+      "daemonset/ovnkube-identity" \
       "deployment/ovnkube-control-plane" \
       "daemonset/ovnkube-node"; do
     if ! KUBECONFIG="$kubeconfig" kubectl rollout status \
@@ -487,6 +527,7 @@ wait_for_ovnk() {
   if [ "$failed" = true ]; then
     echo "Current OVN-Kubernetes pod state:"
     KUBECONFIG="$kubeconfig" kubectl get pods -n ovn-kubernetes
+    return 1
   fi
 }
 
@@ -515,8 +556,21 @@ delete_docker_network() {
   local name=$1
   if $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
     echo "Removing Docker network ${name}..."
-    $OCI_BIN network rm "$name" 2>/dev/null || true
+    $OCI_BIN network rm "$name"
   fi
+}
+
+delete_unused_docker_network() {
+  local name=$1 containers
+  if ! $OCI_BIN network inspect "$name" >/dev/null 2>&1; then
+    return
+  fi
+  containers=$($OCI_BIN network inspect "$name" --format '{{len .Containers}}')
+  if [ "$containers" -gt 0 ]; then
+    echo "Keeping Docker network ${name}: ${containers} container(s) still use it"
+    return
+  fi
+  delete_docker_network "$name"
 }
 
 create_spoke_secret() {
@@ -532,7 +586,8 @@ create_spoke_secret() {
 
   local patched_kubeconfig
   patched_kubeconfig=$(echo "$raw_kubeconfig" | \
-    sed "s|server: https://127.0.0.1:[0-9]*|server: ${spoke_api_url}|")
+    sed "s|server: https://127.0.0.1:[0-9]*|server: ${spoke_api_url}|" | \
+    sed 's|    certificate-authority-data:.*|    insecure-skip-tls-verify: true|')
 
   KUBECONFIG="$hub_kubeconfig" kubectl create namespace plexus-system 2>/dev/null || true
 
